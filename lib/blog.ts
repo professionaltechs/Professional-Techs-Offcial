@@ -1,15 +1,9 @@
-// Server-only storage layer for blog posts.
-//
-// Posts live in data/posts.json. To move to a database later (Supabase,
-// MongoDB, ...), only the functions in this file need to change — every page,
-// API route and the dashboard goes through them.
-import { promises as fs } from "fs";
-import path from "path";
-import { randomUUID } from "crypto";
-import type { BlogPost, BlogPostInput } from "@/types";
+// Server-only Supabase storage layer for blog posts.
+// Every page, API route and dashboard view goes through these functions.
+import { getSupabaseAdmin, getSupabasePublic } from "@/lib/supabase";
+import type { BlogPost, BlogPostInput, PostStatus } from "@/types";
 
-export const DATA_DIR = path.join(process.cwd(), "data");
-const POSTS_FILE = path.join(DATA_DIR, "posts.json");
+const TABLE = "blog_posts";
 
 export class BlogError extends Error {
   code: "SLUG_TAKEN" | "NOT_FOUND";
@@ -19,52 +13,130 @@ export class BlogError extends Error {
   }
 }
 
-// Serialise writes so two saves can't overwrite each other.
-let queue: Promise<unknown> = Promise.resolve();
-function locked<T>(fn: () => Promise<T>): Promise<T> {
-  const run = queue.then(fn, fn);
-  queue = run.catch(() => undefined);
-  return run;
+interface BlogPostRow {
+  id: string;
+  slug: string;
+  title: string;
+  excerpt: string;
+  content: string;
+  cover_image: string | null;
+  category: string;
+  tags: string[] | null;
+  author: string;
+  status: PostStatus;
+  featured: boolean;
+  published_at: string;
+  created_at: string;
+  updated_at: string;
+  seo_title: string | null;
+  seo_description: string | null;
 }
 
-async function readAll(): Promise<BlogPost[]> {
-  try {
-    const raw = await fs.readFile(POSTS_FILE, "utf8");
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as BlogPost[]) : [];
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return [];
-    throw err;
-  }
+function rowToPost(row: BlogPostRow): BlogPost {
+  return {
+    id: row.id,
+    slug: row.slug,
+    title: row.title,
+    excerpt: row.excerpt,
+    content: row.content,
+    coverImage: row.cover_image ?? undefined,
+    category: row.category,
+    tags: Array.isArray(row.tags) ? row.tags : [],
+    author: row.author,
+    status: row.status,
+    featured: Boolean(row.featured),
+    publishedAt: row.published_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    seoTitle: row.seo_title ?? undefined,
+    seoDescription: row.seo_description ?? undefined,
+  };
 }
 
-async function writeAll(posts: BlogPost[]): Promise<void> {
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  await fs.writeFile(POSTS_FILE, JSON.stringify(posts, null, 2), "utf8");
+function toInsertRow(input: BlogPostInput) {
+  return {
+    slug: input.slug,
+    title: input.title,
+    excerpt: input.excerpt,
+    content: input.content,
+    cover_image: input.coverImage ?? null,
+    category: input.category,
+    tags: input.tags ?? [],
+    author: input.author,
+    status: input.status,
+    featured: input.featured,
+    published_at: input.publishedAt,
+    seo_title: input.seoTitle ?? null,
+    seo_description: input.seoDescription ?? null,
+  };
 }
 
-const byDateDesc = (a: BlogPost, b: BlogPost) =>
-  new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime();
+function toUpdateRow(changes: Partial<BlogPostInput>): Record<string, unknown> {
+  const row: Record<string, unknown> = {
+    updated_at: new Date().toISOString(),
+  };
+
+  if (changes.slug !== undefined) row.slug = changes.slug;
+  if (changes.title !== undefined) row.title = changes.title;
+  if (changes.excerpt !== undefined) row.excerpt = changes.excerpt;
+  if (changes.content !== undefined) row.content = changes.content;
+  if ("coverImage" in changes) row.cover_image = changes.coverImage ?? null;
+  if (changes.category !== undefined) row.category = changes.category;
+  if (changes.tags !== undefined) row.tags = changes.tags;
+  if (changes.author !== undefined) row.author = changes.author;
+  if (changes.status !== undefined) row.status = changes.status;
+  if (changes.featured !== undefined) row.featured = changes.featured;
+  if (changes.publishedAt !== undefined) row.published_at = changes.publishedAt;
+  if ("seoTitle" in changes) row.seo_title = changes.seoTitle ?? null;
+  if ("seoDescription" in changes) row.seo_description = changes.seoDescription ?? null;
+
+  return row;
+}
 
 /** Every post, drafts included (dashboard). */
 export async function getAllPosts(): Promise<BlogPost[]> {
-  return (await readAll()).sort(byDateDesc);
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from(TABLE)
+    .select("*")
+    .order("published_at", { ascending: false });
+
+  if (error) throw new Error(`Failed to fetch posts: ${error.message}`);
+  return ((data ?? []) as BlogPostRow[]).map(rowToPost);
 }
 
 /** Published posts only (public site). */
 export async function getPublishedPosts(): Promise<BlogPost[]> {
-  return (await getAllPosts()).filter((p) => p.status === "published");
+  const supabase = getSupabasePublic();
+  const { data, error } = await supabase
+    .from(TABLE)
+    .select("*")
+    .eq("status", "published")
+    .order("published_at", { ascending: false });
+
+  if (error) throw new Error(`Failed to fetch published posts: ${error.message}`);
+  return ((data ?? []) as BlogPostRow[]).map(rowToPost);
 }
 
 export async function getPostBySlug(slug: string, includeDrafts = false): Promise<BlogPost | null> {
-  const post = (await readAll()).find((p) => p.slug === slug);
-  if (!post) return null;
-  if (post.status !== "published" && !includeDrafts) return null;
-  return post;
+  const supabase = includeDrafts ? getSupabaseAdmin() : getSupabasePublic();
+  let query = supabase.from(TABLE).select("*").eq("slug", slug);
+  if (!includeDrafts) query = query.eq("status", "published");
+
+  const { data, error } = await query.maybeSingle();
+  if (error) throw new Error(`Failed to fetch post by slug: ${error.message}`);
+  return data ? rowToPost(data as BlogPostRow) : null;
 }
 
 export async function getPostById(id: string): Promise<BlogPost | null> {
-  return (await readAll()).find((p) => p.id === id) ?? null;
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase.from(TABLE).select("*").eq("id", id).maybeSingle();
+  if (error) {
+    // Invalid UUID format should resolve as not found rather than throwing a 500
+    if (error.code === "22P02") return null;
+    throw new Error(`Failed to fetch post by id: ${error.message}`);
+  }
+  return data ? rowToPost(data as BlogPostRow) : null;
 }
 
 export async function getRelatedPosts(post: BlogPost, limit = 3): Promise<BlogPost[]> {
@@ -75,48 +147,79 @@ export async function getRelatedPosts(post: BlogPost, limit = 3): Promise<BlogPo
 }
 
 export async function getCategories(publishedOnly = true): Promise<{ name: string; count: number }[]> {
-  const posts = publishedOnly ? await getPublishedPosts() : await getAllPosts();
+  const supabase = publishedOnly ? getSupabasePublic() : getSupabaseAdmin();
+  let query = supabase.from(TABLE).select("category");
+  if (publishedOnly) query = query.eq("status", "published");
+
+  const { data, error } = await query;
+  if (error) throw new Error(`Failed to fetch categories: ${error.message}`);
+
   const counts = new Map<string, number>();
-  for (const p of posts) counts.set(p.category, (counts.get(p.category) ?? 0) + 1);
+  for (const row of (data ?? []) as { category: string }[]) {
+    counts.set(row.category, (counts.get(row.category) ?? 0) + 1);
+  }
   return Array.from(counts, ([name, count]) => ({ name, count })).sort((a, b) =>
     a.name.localeCompare(b.name)
   );
 }
 
-export function createPost(input: BlogPostInput): Promise<BlogPost> {
-  return locked(async () => {
-    const posts = await readAll();
-    if (posts.some((p) => p.slug === input.slug)) {
+export async function createPost(input: BlogPostInput): Promise<BlogPost> {
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from(TABLE)
+    .insert(toInsertRow(input))
+    .select("*")
+    .single();
+
+  if (error) {
+    if (error.code === "23505") {
       throw new BlogError("SLUG_TAKEN", "Another post already uses this slug.");
     }
-    const now = new Date().toISOString();
-    const post: BlogPost = { ...input, id: randomUUID(), createdAt: now, updatedAt: now };
-    posts.push(post);
-    await writeAll(posts);
-    return post;
-  });
+    throw new Error(`Failed to create post: ${error.message}`);
+  }
+
+  return rowToPost(data as BlogPostRow);
 }
 
-export function updatePost(id: string, changes: Partial<BlogPostInput>): Promise<BlogPost> {
-  return locked(async () => {
-    const posts = await readAll();
-    const index = posts.findIndex((p) => p.id === id);
-    if (index === -1) throw new BlogError("NOT_FOUND", "Post not found.");
-    if (changes.slug && posts.some((p) => p.slug === changes.slug && p.id !== id)) {
+export async function updatePost(id: string, changes: Partial<BlogPostInput>): Promise<BlogPost> {
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from(TABLE)
+    .update(toUpdateRow(changes))
+    .eq("id", id)
+    .select("*")
+    .maybeSingle();
+
+  if (error) {
+    if (error.code === "23505") {
       throw new BlogError("SLUG_TAKEN", "Another post already uses this slug.");
     }
-    const updated: BlogPost = { ...posts[index], ...changes, updatedAt: new Date().toISOString() };
-    posts[index] = updated;
-    await writeAll(posts);
-    return updated;
-  });
+    if (error.code === "22P02") {
+      throw new BlogError("NOT_FOUND", "Post not found.");
+    }
+    throw new Error(`Failed to update post: ${error.message}`);
+  }
+
+  if (!data) throw new BlogError("NOT_FOUND", "Post not found.");
+  return rowToPost(data as BlogPostRow);
 }
 
-export function deletePost(id: string): Promise<void> {
-  return locked(async () => {
-    const posts = await readAll();
-    const next = posts.filter((p) => p.id !== id);
-    if (next.length === posts.length) throw new BlogError("NOT_FOUND", "Post not found.");
-    await writeAll(next);
-  });
+export async function deletePost(id: string): Promise<void> {
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from(TABLE)
+    .delete()
+    .eq("id", id)
+    .select("id");
+
+  if (error) {
+    if (error.code === "22P02") {
+      throw new BlogError("NOT_FOUND", "Post not found.");
+    }
+    throw new Error(`Failed to delete post: ${error.message}`);
+  }
+
+  if (!data || data.length === 0) {
+    throw new BlogError("NOT_FOUND", "Post not found.");
+  }
 }

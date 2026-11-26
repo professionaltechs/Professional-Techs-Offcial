@@ -59,6 +59,5 @@ See `app/` for routes, `components/` for UI (layout, sections, three, ui, shared
 
 - Public blog: `/blog` (search, category filters, featured post) and `/blog/[slug]` (article page with table of contents, share buttons, related posts, SEO + structured data).
 - Admin dashboard: `/admin` (sign in at `/admin/login`). Create, edit, publish/unpublish and delete posts, upload images, write in Markdown with live preview.
-- Setup: copy `.env.local.example` to `.env.local` and set `ADMIN_EMAIL`, `ADMIN_PASSWORD` and `ADMIN_SESSION_SECRET`, then run `npm install` (adds `react-markdown` and `remark-gfm`) and `npm run dev`.
-- Storage: posts are saved in `data/posts.json`, uploaded images in `data/uploads/` (served from `/media/<file>`). All reads/writes go through `lib/blog.ts`, so moving to a database later only means changing that one file.
-- Hosting note: saving from the dashboard needs a writable disk (VPS, cPanel Node hosting, or your own computer). On serverless hosts like Vercel the file system is read-only, so write posts locally and commit/deploy `data/posts.json` and `data/uploads/`, or switch `lib/blog.ts` to a database.
+- Setup: copy `.env.local.example` to `.env.local` and set `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `ADMIN_SESSION_SECRET`, `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY`, then run `npm install` and `npm run dev`.
+- Storage: posts live in Supabase (`public.blog_posts` table via `lib/blog.ts`) and uploaded blog images live in Supabase Storage (`blog-images` public bucket via `app/api/admin/upload/route.ts`). Legacy local uploads in `data/uploads/` continue to resolve via `/media/<file>`.
